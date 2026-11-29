@@ -103,6 +103,24 @@ ev_load() {
 }
 
 # ------------------------------------------------------------------ 自检 --
+# 给图形界面用的机器可读状态：key=value，一行一个
+do_state() {
+	echo "root=$(id -u)"
+	ev=$(find_ev 2>/dev/null)
+	echo "ev=${ev:-none}"
+	if [ -f "$REAL" ]; then
+		echo "kernelsu=$(md5of "$REAL")"
+	else
+		echo "kernelsu=none"
+	fi
+	if [ -f "$CAPKO" ]; then echo "capko=ok"; else echo "capko=none"; fi
+	if [ -e "$CAPPROC" ]; then
+		echo "capchan=on"
+	else
+		echo "capchan=off"
+	fi
+}
+
 do_check() {
 	hr
 	say "dastool $VERSION  设备自检"
@@ -269,6 +287,7 @@ menu() {
 
 case "$1" in
 	check) do_check ;;
+	state) do_state ;;
 	load)  need_root; [ -n "$2" ] || die "用法: load <ko 路径>"; ev_load "$2" ;;
 	cap)
 		case "$2" in
