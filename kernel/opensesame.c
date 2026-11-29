@@ -58,6 +58,7 @@ struct nb_ctx {
 	u32 hit;
 	unsigned long nh;
 	long orig;
+	const char *name;
 };
 
 static int lm_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -84,7 +85,8 @@ static struct kretprobe rp_load_module = {
 	.maxactive = 8,
 };
 
-static int nb_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+static int nb_entry_common(struct kretprobe_instance *ri, struct pt_regs *regs,
+			   const char *name)
 {
 	struct nb_ctx *c = (struct nb_ctx *)ri->data;
 
@@ -92,6 +94,7 @@ static int nb_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	c->hit = 0;
 	c->nh = 0;
 	c->orig = 0;
+	c->name = name;
 
 	if (!atomic_read(&g_in_load))
 		return 0;
@@ -101,9 +104,18 @@ static int nb_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	c->hit = 1;
 	c->nh = regs->regs[0];
 	if (feat_enabled[IDX_DBG])
-		pr_info("%s 命中: nh=%px (模块加载中)\n",
-			ri->rp->kp.symbol_name, (void *)c->nh);
+		pr_info("%s 命中: nh=%px (模块加载中)\n", name, (void *)c->nh);
 	return 0;
+}
+
+static int nb_b_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	return nb_entry_common(ri, regs, "blocking_notifier_call_chain");
+}
+
+static int nb_a_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	return nb_entry_common(ri, regs, "atomic_notifier_call_chain");
 }
 
 static int nb_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -119,23 +131,22 @@ static int nb_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 	if (c->orig != 0 && c->orig != 1) {
 		regs->regs[0] = 1;	/* NOTIFY_OK */
-		pr_info("%s 返回 %ld -> 强制 NOTIFY_OK\n",
-			ri->rp->kp.symbol_name, c->orig);
+		pr_info("%s 返回 %ld -> 强制 NOTIFY_OK\n", c->name, c->orig);
 	}
 	return 0;
 }
 
-#define NB_RP_INIT(nm) {			\
+#define NB_RP_INIT(nm, ef) {			\
 	.kp = { .symbol_name = nm },		\
-	.entry_handler = nb_entry,		\
+	.entry_handler = ef,			\
 	.handler = nb_ret,			\
 	.data_size = sizeof(struct nb_ctx),	\
 	.maxactive = 64,			\
 }
 
 static struct kretprobe rp_nb[] = {
-	NB_RP_INIT("blocking_notifier_call_chain"),
-	NB_RP_INIT("atomic_notifier_call_chain"),
+	NB_RP_INIT("blocking_notifier_call_chain", nb_b_entry),
+	NB_RP_INIT("atomic_notifier_call_chain",   nb_a_entry),
 };
 
 /* ── v3 遗留: cal_info -> 0 ── */
