@@ -106,31 +106,39 @@ static int hb_apply(int idx, bool enable)
 	return 0;
 }
 
-/* param arg 传 1-based 索引 (避开 NULL), setter 减回 0-based */
+/* kp->arg 必须指向真实的 bool (param_get_bool 会解引用它!), 通过指针比较确定是哪个特征 */
 static int hb_set(const char *val, const struct kernel_param *kp)
 {
-	int idx = (int)(long)kp->arg - 1;
-	bool want, *enabled = &feat_enabled[idx];
+	int idx, i;
+	bool want;
 	int ret;
+
+	/* 找出 kp->arg 对应 feat_enabled 的哪一项 */
+	for (i = 0; i < N_FEAT; i++)
+		if (kp->arg == &feat_enabled[i])
+			break;
+	if (i >= N_FEAT)
+		return -EINVAL;
+	idx = i;
 
 	ret = kstrtobool(val, &want);
 	if (ret)
 		return ret;
 
 	mutex_lock(&hb_lock);
-	if (*enabled == want) {
+	if (feat_enabled[idx] == want) {
 		mutex_unlock(&hb_lock);
 		return 0;
 	}
 	/* init 之前只记录参数, 真正注册在 init 中完成 */
 	if (!hb_initialized) {
-		*enabled = want;
+		feat_enabled[idx] = want;
 		mutex_unlock(&hb_lock);
 		return 0;
 	}
 	ret = hb_apply(idx, want);
 	if (!ret)
-		*enabled = want;
+		feat_enabled[idx] = want;
 	mutex_unlock(&hb_lock);
 	return ret;
 }
@@ -140,10 +148,11 @@ static const struct kernel_param_ops hb_bool_ops = {
 	.get = param_get_bool,
 };
 
-module_param_cb(allow,   &hb_bool_ops, (void *)1L, 0644); /* -> IDX_ALLOW */
-module_param_cb(consume, &hb_bool_ops, (void *)2L, 0644); /* -> IDX_CONSUME */
-module_param_cb(nb,      &hb_bool_ops, (void *)3L, 0644); /* -> IDX_NB */
-module_param_cb(rh,      &hb_bool_ops, (void *)4L, 0644); /* -> IDX_RH */
+/* 关键: arg 传真实 bool* 地址, 不能传整数! 否则 param_get_bool 解引用非法地址 -> panic */
+module_param_cb(allow,   &hb_bool_ops, &feat_enabled[IDX_ALLOW],   0644);
+module_param_cb(consume, &hb_bool_ops, &feat_enabled[IDX_CONSUME], 0644);
+module_param_cb(nb,      &hb_bool_ops, &feat_enabled[IDX_NB],      0644);
+module_param_cb(rh,      &hb_bool_ops, &feat_enabled[IDX_RH],      0644);
 
 static int __init hb_init(void)
 {
