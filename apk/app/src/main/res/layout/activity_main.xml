@@ -28,21 +28,38 @@
             android:textColor="#6E8090"
             android:textSize="13sp" />
 
-        <TextView
-            android:id="@+id/chip"
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:background="@drawable/bg_chip_bad"
-            android:paddingLeft="12dp"
-            android:paddingTop="5dp"
-            android:paddingRight="12dp"
-            android:paddingBottom="5dp"
-            android:text="root 服务未连接"
-            android:textColor="#FF8A80"
-            android:textSize="12sp" />
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-        <!-- ① 连接 root 服务 -->
+            <TextView
+                android:id="@+id/chip"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_chip_bad"
+                android:paddingLeft="12dp"
+                android:paddingTop="5dp"
+                android:paddingRight="12dp"
+                android:paddingBottom="5dp"
+                android:text="root 未检测"
+                android:textColor="#FF8A80"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/btnRecheck"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="12dp"
+                android:padding="6dp"
+                android:text="重新检测"
+                android:textColor="#4FC3F7"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <!-- ① 释放工具 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -54,75 +71,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="① 连接 root 服务"
-                android:textColor="#E3EDF3"
-                android:textSize="16sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text="这台机器的 KernelSU 是晚加载的，应用进程调不到 su，所以要先起一个 root 服务。每次重启手机后执行一次即可，之后就全在应用里点。"
-                android:textColor="#8FA3B3"
-                android:textSize="12sp"
-                android:lineSpacingExtra="3dp" />
-
-            <TextView
-                android:id="@+id/svcCmd"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:background="@drawable/bg_log"
-                android:fontFamily="monospace"
-                android:padding="10dp"
-                android:text='adb shell su -c "sh /data/adb/dastoold.sh"'
-                android:textColor="#9FD5F5"
-                android:textIsSelectable="true"
-                android:textSize="11sp" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:orientation="horizontal">
-
-                <Button
-                    android:id="@+id/btnReconnect"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:background="@drawable/bg_btn_accent"
-                    android:text="重新连接"
-                    android:textColor="#FFFFFF"
-                    android:textSize="13sp" />
-
-                <Button
-                    android:id="@+id/btnCopy"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginLeft="8dp"
-                    android:layout_weight="1"
-                    android:background="@drawable/bg_btn"
-                    android:text="复制命令"
-                    android:textColor="#CFE0EB"
-                    android:textSize="13sp" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <!-- ② 释放工具 -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:background="@drawable/bg_card"
-            android:orientation="vertical"
-            android:padding="16dp">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="② 释放工具文件"
+                android:text="① 释放工具文件"
                 android:textColor="#E3EDF3"
                 android:textSize="16sp"
                 android:textStyle="bold" />
@@ -147,7 +96,7 @@
                 android:textSize="13sp" />
         </LinearLayout>
 
-        <!-- ③ 装载驱动 -->
+        <!-- ② 装载驱动 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -159,7 +108,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="③ 装载驱动"
+                android:text="② 装载驱动"
                 android:textColor="#E3EDF3"
                 android:textSize="16sp"
                 android:textStyle="bold" />
@@ -184,7 +133,7 @@
                 android:textSize="13sp" />
         </LinearLayout>
 
-        <!-- ④ 捕获 -->
+        <!-- ③ 捕获 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -196,7 +145,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="④ 捕获驱动镜像"
+                android:text="③ 捕获驱动镜像"
                 android:textColor="#E3EDF3"
                 android:textSize="16sp"
                 android:textStyle="bold" />
@@ -272,8 +221,8 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical">
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
                 <TextView
                     android:layout_width="0dp"
@@ -307,10 +256,10 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:fontFamily="monospace"
+                    android:lineSpacingExtra="2dp"
                     android:textColor="#C9DAE5"
                     android:textIsSelectable="true"
-                    android:textSize="11sp"
-                    android:lineSpacingExtra="2dp" />
+                    android:textSize="11sp" />
             </ScrollView>
         </LinearLayout>
 
