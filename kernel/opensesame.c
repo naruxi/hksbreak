@@ -1,86 +1,178 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * hksdump - 用 kprobe 泄漏 hks-dfd 判定链符号的真实地址 + dump 机器码
+ * hksbreak v3 - 基于反汇编, hook hks-dfd 哈希校验函数 cal_info
  *
- * 原理: register_kprobe() 成功后, kp.addr 就是该符号的真实内核地址
- * (即使 /proc/kallsyms 因 kptr_restrict=2 显示为 0)。借此在 dmesg 打印
- * 各判定函数的地址和前 N 字节机器码, 供离线反汇编分析真正的判定逻辑。
- * 纯只读, 不改任何返回值, 加载即 dump, 不做 hook。
+ * 反汇编发现 (register_kprobe 泄漏地址 + capstone):
+ *   cal_info(): 默认 mov w0,#-0x16 (EINVAL) 表示校验失败, 成功返回 0。
+ *     逻辑: ldr x8,[x0,#0x10]; bl cal_dg; csel w0,wzr,w8,eq -> 成功 0 / 失败 -22
+ *   这是"模块哈希是否在白名单 kh_arr"的判定核心。
+ *   lm_allow 只是白名单链表辅助函数, 不走判定路径 (所以之前 hook 它无效)。
+ *
+ * 策略: 让 cal_info 恒返回 0 (哈希校验永远"通过"), 使任意 ko 都被视作已登记。
+ *
+ * 开关 (sysfs, 默认全 0):
+ *   calinfo -> cal_info  ret=0 (成功)
+ *   caldg   -> cal_dg    ret=0 (哈希计算成功)
+ *   fids    -> check_fids ret=0
+ *   pds     -> check_pds  ret=0
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/module.h>
 #include <linux/kprobes.h>
-#include <linux/uaccess.h>
-#include <linux/kallsyms.h>
+#include <linux/kstrtox.h>
+#include <linux/mutex.h>
+#include <linux/moduleparam.h>
 
-static const char *targets[] = {
-	"ph_load_module",
-	"lm_entry_handler",
-	"rh_load_module",
-	"_kr_sv_set",
-	"_kr_sv_get",
-	"lm_allow",
-	"lm_consume",
-	"do_block",
-	"check_canary",
-	"check_pds",
-	"check_fids",
-	"cal_info",
-	"cal_dg",
-	"alreadyin",
+enum {
+	IDX_CALINFO = 0,
+	IDX_CALDG,
+	IDX_FIDS,
+	IDX_PDS,
+	N_FEAT,
 };
 
-static struct kprobe kps[ARRAY_SIZE(targets)];
+static bool feat_enabled[N_FEAT];
+static bool feat_registered[N_FEAT];
+static bool hb_initialized;
+static DEFINE_MUTEX(hb_lock);
 
-static void dump_code(const char *name, unsigned long addr)
+static const char *feat_name[N_FEAT] = {
+	[IDX_CALINFO] = "calinfo(cal_info)",
+	[IDX_CALDG]   = "caldg(cal_dg)",
+	[IDX_FIDS]    = "fids(check_fids)",
+	[IDX_PDS]     = "pds(check_pds)",
+};
+
+/* cal_info 成功=0; 其它校验函数也按 0=成功处理 */
+static int hb_ret_zero(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	u8 buf[256];
-	int i, n = 256;
-	int got;
-
-	if (!addr) {
-		pr_info("[dump] %-20s addr=NULL\n", name);
-		return;
-	}
-	got = copy_from_kernel_nofault(buf, (void __force *)addr, n);
-	if (got) {
-		pr_info("[dump] %-20s addr=%px read_fail=%d\n", name, (void *)addr, got);
-		return;
-	}
-	pr_info("[dump] %-20s addr=%px\n", name, (void *)addr);
-	for (i = 0; i < n; i += 16) {
-		pr_info("[code] %02x %02x %02x %02x %02x %02x %02x %02x  %02x %02x %02x %02x %02x %02x %02x %02x\n",
-			buf[i], buf[i+1], buf[i+2], buf[i+3],
-			buf[i+4], buf[i+5], buf[i+6], buf[i+7],
-			buf[i+8], buf[i+9], buf[i+10], buf[i+11],
-			buf[i+12], buf[i+13], buf[i+14], buf[i+15]);
-	}
+	regs->regs[0] = 0;
+	return 0;
 }
 
-static int __init hd_init(void)
+static struct kretprobe hb_rp[N_FEAT] = {
+	[IDX_CALINFO] = { .kp = { .symbol_name = "cal_info" },   .handler = hb_ret_zero, .maxactive = 8 },
+	[IDX_CALDG]   = { .kp = { .symbol_name = "cal_dg" },     .handler = hb_ret_zero, .maxactive = 8 },
+	[IDX_FIDS]    = { .kp = { .symbol_name = "check_fids" }, .handler = hb_ret_zero, .maxactive = 8 },
+	[IDX_PDS]     = { .kp = { .symbol_name = "check_pds" },  .handler = hb_ret_zero, .maxactive = 8 },
+};
+
+static int hb_apply(int idx, bool enable)
 {
-	int i, ret;
+	int ret;
 
-	pr_info("hksdump 开始, 目标符号 %zu 个\n", ARRAY_SIZE(targets));
-
-	for (i = 0; i < ARRAY_SIZE(targets); i++) {
-		kps[i].symbol_name = targets[i];
-		ret = register_kprobe(&kps[i]);
+	if (enable) {
+		if (feat_registered[idx])
+			return 0;
+		ret = register_kretprobe(&hb_rp[idx]);
 		if (ret) {
-			pr_info("[dump] %-20s register_fail=%d\n", targets[i], ret);
-			continue;
+			pr_err("%s 注册失败 (%d)\n", feat_name[idx], ret);
+			return ret;
 		}
-		dump_code(targets[i], (unsigned long)kps[i].addr);
-		unregister_kprobe(&kps[i]);
+		feat_registered[idx] = true;
+		pr_info("%s 已 hook (ret=0)\n", feat_name[idx]);
+		return 0;
 	}
 
-	pr_info("hksdump 完成\n");
-	/* 加载后自动卸载, 不留痕迹 */
-	return -EINVAL;
+	if (feat_registered[idx]) {
+		unregister_kretprobe(&hb_rp[idx]);
+		feat_registered[idx] = false;
+		pr_info("%s 已关闭\n", feat_name[idx]);
+	}
+	return 0;
 }
 
-module_init(hd_init);
+static int hb_set(const char *val, const struct kernel_param *kp)
+{
+	int idx, i;
+	bool want;
+	int ret;
+
+	for (i = 0; i < N_FEAT; i++)
+		if (kp->arg == &feat_enabled[i])
+			break;
+	if (i >= N_FEAT)
+		return -EINVAL;
+	idx = i;
+
+	ret = kstrtobool(val, &want);
+	if (ret)
+		return ret;
+
+	mutex_lock(&hb_lock);
+	if (feat_enabled[idx] == want) {
+		mutex_unlock(&hb_lock);
+		return 0;
+	}
+	if (!hb_initialized) {
+		feat_enabled[idx] = want;
+		mutex_unlock(&hb_lock);
+		return 0;
+	}
+	ret = hb_apply(idx, want);
+	if (!ret)
+		feat_enabled[idx] = want;
+	mutex_unlock(&hb_lock);
+	return ret;
+}
+
+static const struct kernel_param_ops hb_bool_ops = {
+	.set = hb_set,
+	.get = param_get_bool,
+};
+
+module_param_cb(calinfo, &hb_bool_ops, &feat_enabled[IDX_CALINFO], 0644);
+module_param_cb(caldg,   &hb_bool_ops, &feat_enabled[IDX_CALDG],   0644);
+module_param_cb(fids,    &hb_bool_ops, &feat_enabled[IDX_FIDS],    0644);
+module_param_cb(pds,     &hb_bool_ops, &feat_enabled[IDX_PDS],     0644);
+
+static int __init hb_init(void)
+{
+	int ret, i;
+
+	if (!IS_ENABLED(CONFIG_ARM64)) {
+		pr_err("仅 arm64\n");
+		return -EINVAL;
+	}
+
+	mutex_lock(&hb_lock);
+	for (i = 0; i < N_FEAT; i++) {
+		if (!feat_enabled[i])
+			continue;
+		ret = hb_apply(i, true);
+		if (ret) {
+			while (--i >= 0)
+				if (feat_registered[i])
+					hb_apply(i, false);
+			mutex_unlock(&hb_lock);
+			return ret;
+		}
+	}
+	hb_initialized = true;
+	mutex_unlock(&hb_lock);
+	pr_info("hksbreak v3 已加载: calinfo=%d caldg=%d fids=%d pds=%d\n",
+		feat_enabled[IDX_CALINFO], feat_enabled[IDX_CALDG],
+		feat_enabled[IDX_FIDS], feat_enabled[IDX_PDS]);
+	return 0;
+}
+
+static void __exit hb_exit(void)
+{
+	int i;
+
+	mutex_lock(&hb_lock);
+	hb_initialized = false;
+	for (i = 0; i < N_FEAT; i++)
+		if (feat_registered[i])
+			hb_apply(i, false);
+	mutex_unlock(&hb_lock);
+	pr_info("hksbreak v3 已卸载\n");
+}
+
+module_init(hb_init);
+module_exit(hb_exit);
+
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("hks-dfd symbol address + code dumper");
+MODULE_DESCRIPTION("hks-dfd cal_info hash-check neutralizer (v3)");
