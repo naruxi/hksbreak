@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * hksbreak v3 - 基于反汇编, hook hks-dfd 哈希校验函数 cal_info
+ * hksbreak v4 - 直击 hks-dfd 第二层: 模块通知链
  *
- * 反汇编发现 (register_kprobe 泄漏地址 + capstone):
- *   cal_info(): 默认 mov w0,#-0x16 (EINVAL) 表示校验失败, 成功返回 0。
- *     逻辑: ldr x8,[x0,#0x10]; bl cal_dg; csel w0,wzr,w8,eq -> 成功 0 / 失败 -22
- *   这是"模块哈希是否在白名单 kh_arr"的判定核心。
- *   lm_allow 只是白名单链表辅助函数, 不走判定路径 (所以之前 hook 它无效)。
+ * ── 结论来源 (v3 实测) ────────────────────────────────────────────
+ *   v3 hook cal_info -> 0 之后, DAS 加载依然 errno=1 EPERM, 且日志出现
+ *     hks-dfd: kh_in_ret=0, 162          <- 第一层(kprobe)已放行
+ *     hks-dfd: phlm num--=1011,28946,das驱动加载  <- 第二层通知链被调用
+ *   而 kernel/module/main.c 里 load_module() 对通知链返回值只做一个处理:
+ *     if (ret != NOTIFY_OK) ret = -EPERM;
+ *   所以 errno=1 的唯一来源就是这条通知链, 与 cal_info / 哈希校验无关。
  *
- * 策略: 让 cal_info 恒返回 0 (哈希校验永远"通过"), 使任意 ko 都被视作已登记。
+ * ── 策略 ──────────────────────────────────────────────────────────
+ *   只在 load_module() 执行期间, 把 notifier_call_chain 的返回值
+ *   强制改成 NOTIFY_OK(1)。不在模块加载时完全不干预, 因此对
+ *   netdev/cpu/reboot 等其它通知链零影响。
  *
- * 开关 (sysfs, 默认全 0):
- *   calinfo -> cal_info  ret=0 (成功)
- *   caldg   -> cal_dg    ret=0 (哈希计算成功)
- *   fids    -> check_fids ret=0
- *   pds     -> check_pds  ret=0
+ * ── 开关 (sysfs, 默认) ────────────────────────────────────────────
+ *   nbforce = Y   load_module 期间强制通知链返回 NOTIFY_OK
+ *   dbg     = Y   打印命中的链地址 / 被拦截的原始返回值
+ *   calinfo = N   (v3 遗留, 已验证无效)
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
@@ -24,71 +28,174 @@
 #include <linux/kstrtox.h>
 #include <linux/mutex.h>
 #include <linux/moduleparam.h>
+#include <linux/sched.h>
+#include <linux/sched/task.h>
 
 enum {
-	IDX_CALINFO = 0,
-	IDX_CALDG,
-	IDX_FIDS,
-	IDX_PDS,
+	IDX_NBFORCE = 0,
+	IDX_DBG,
+	IDX_CALINFO,
 	N_FEAT,
 };
 
-static bool feat_enabled[N_FEAT];
-static bool feat_registered[N_FEAT];
+static bool feat_enabled[N_FEAT] = {
+	[IDX_NBFORCE] = true,
+	[IDX_DBG]     = true,
+	[IDX_CALINFO] = false,
+};
+
 static bool hb_initialized;
 static DEFINE_MUTEX(hb_lock);
 
-static const char *feat_name[N_FEAT] = {
-	[IDX_CALINFO] = "calinfo(cal_info)",
-	[IDX_CALDG]   = "caldg(cal_dg)",
-	[IDX_FIDS]    = "fids(check_fids)",
-	[IDX_PDS]     = "pds(check_pds)",
+/* ── load_module 期间的“门”, 只有门内才动通知链返回值 ── */
+static atomic_t g_in_load = ATOMIC_INIT(0);
+static pid_t g_loader_pid;
+
+/* ── 通知链 kretprobe 共用上下文 ── */
+#define NB_CTX_MAGIC 0x4e424652u
+struct nb_ctx {
+	u32 magic;
+	u32 hit;
+	unsigned long nh;
+	long orig;
 };
 
-/* cal_info 成功=0; 其它校验函数也按 0=成功处理 */
+static int lm_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	atomic_set(&g_in_load, 1);
+	g_loader_pid = current->pid;
+	return 0;
+}
+
+static int lm_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	long ret = regs->regs[0];
+
+	atomic_set(&g_in_load, 0);
+	if (feat_enabled[IDX_DBG])
+		pr_info("load_module() 返回 %ld\n", ret);
+	return 0;
+}
+
+static struct kretprobe rp_load_module = {
+	.kp = { .symbol_name = "load_module" },
+	.entry_handler = lm_entry,
+	.handler = lm_ret,
+	.maxactive = 8,
+};
+
+static int nb_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct nb_ctx *c = (struct nb_ctx *)ri->data;
+
+	c->magic = NB_CTX_MAGIC;
+	c->hit = 0;
+	c->nh = 0;
+	c->orig = 0;
+
+	if (!atomic_read(&g_in_load))
+		return 0;
+	if (current->pid != g_loader_pid)
+		return 0;
+
+	c->hit = 1;
+	c->nh = regs->regs[0];
+	if (feat_enabled[IDX_DBG])
+		pr_info("%s 命中: nh=%px (模块加载中)\n",
+			ri->rp->kp.symbol_name, (void *)c->nh);
+	return 0;
+}
+
+static int nb_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct nb_ctx *c = (struct nb_ctx *)ri->data;
+
+	if (c->magic != NB_CTX_MAGIC || !c->hit)
+		return 0;
+
+	c->orig = (long)regs->regs[0];
+	if (!feat_enabled[IDX_NBFORCE])
+		return 0;
+
+	if (c->orig != 0 && c->orig != 1) {
+		regs->regs[0] = 1;	/* NOTIFY_OK */
+		pr_info("%s 返回 %ld -> 强制 NOTIFY_OK\n",
+			ri->rp->kp.symbol_name, c->orig);
+	}
+	return 0;
+}
+
+#define NB_RP_INIT(nm) {			\
+	.kp = { .symbol_name = nm },		\
+	.entry_handler = nb_entry,		\
+	.handler = nb_ret,			\
+	.data_size = sizeof(struct nb_ctx),	\
+	.maxactive = 64,			\
+}
+
+static struct kretprobe rp_nb[] = {
+	NB_RP_INIT("blocking_notifier_call_chain"),
+	NB_RP_INIT("atomic_notifier_call_chain"),
+};
+
+/* ── v3 遗留: cal_info -> 0 ── */
 static int hb_ret_zero(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	regs->regs[0] = 0;
 	return 0;
 }
 
-static struct kretprobe hb_rp[N_FEAT] = {
-	[IDX_CALINFO] = { .kp = { .symbol_name = "cal_info" },   .handler = hb_ret_zero, .maxactive = 8 },
-	[IDX_CALDG]   = { .kp = { .symbol_name = "cal_dg" },     .handler = hb_ret_zero, .maxactive = 8 },
-	[IDX_FIDS]    = { .kp = { .symbol_name = "check_fids" }, .handler = hb_ret_zero, .maxactive = 8 },
-	[IDX_PDS]     = { .kp = { .symbol_name = "check_pds" },  .handler = hb_ret_zero, .maxactive = 8 },
+static struct kretprobe rp_cal_info = {
+	.kp = { .symbol_name = "cal_info" },
+	.handler = hb_ret_zero,
+	.maxactive = 8,
 };
 
-static int hb_apply(int idx, bool enable)
+/* ── 注册/卸载 ── */
+static bool reg_load, reg_nb[ARRAY_SIZE(rp_nb)], reg_cal;
+
+static void hb_register_all(void)
 {
-	int ret;
+	int i, ret;
 
-	if (enable) {
-		if (feat_registered[idx])
-			return 0;
-		ret = register_kretprobe(&hb_rp[idx]);
+	ret = register_kretprobe(&rp_load_module);
+	if (ret) {
+		pr_err("load_module 注册失败 (%d)\n", ret);
+	} else {
+		reg_load = true;
+		pr_info("load_module 已挂钩\n");
+	}
+
+	for (i = 0; i < ARRAY_SIZE(rp_nb); i++) {
+		ret = register_kretprobe(&rp_nb[i]);
 		if (ret) {
-			pr_err("%s 注册失败 (%d)\n", feat_name[idx], ret);
-			return ret;
+			pr_err("%s 注册失败 (%d)\n", rp_nb[i].kp.symbol_name, ret);
+			continue;
 		}
-		feat_registered[idx] = true;
-		pr_info("%s 已 hook (ret=0)\n", feat_name[idx]);
-		return 0;
+		reg_nb[i] = true;
+		pr_info("%s 已挂钩\n", rp_nb[i].kp.symbol_name);
 	}
+}
 
-	if (feat_registered[idx]) {
-		unregister_kretprobe(&hb_rp[idx]);
-		feat_registered[idx] = false;
-		pr_info("%s 已关闭\n", feat_name[idx]);
+static void hb_unregister_all(void)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(rp_nb); i++)
+		if (reg_nb[i]) {
+			unregister_kretprobe(&rp_nb[i]);
+			reg_nb[i] = false;
+		}
+	if (reg_load) {
+		unregister_kretprobe(&rp_load_module);
+		reg_load = false;
 	}
-	return 0;
 }
 
 static int hb_set(const char *val, const struct kernel_param *kp)
 {
-	int idx, i;
+	int idx, i, ret = 0;
 	bool want;
-	int ret;
 
 	for (i = 0; i < N_FEAT; i++)
 		if (kp->arg == &feat_enabled[i])
@@ -106,14 +213,25 @@ static int hb_set(const char *val, const struct kernel_param *kp)
 		mutex_unlock(&hb_lock);
 		return 0;
 	}
-	if (!hb_initialized) {
-		feat_enabled[idx] = want;
-		mutex_unlock(&hb_lock);
-		return 0;
+	feat_enabled[idx] = want;
+
+	/* calinfo 是独立 hook, 需要即时注册/注销 */
+	if (idx == IDX_CALINFO && hb_initialized) {
+		if (want) {
+			ret = register_kretprobe(&rp_cal_info);
+			if (ret) {
+				pr_err("cal_info 注册失败 (%d)\n", ret);
+				feat_enabled[idx] = false;
+			} else {
+				reg_cal = true;
+				pr_info("cal_info 已挂钩 (ret=0)\n");
+			}
+		} else if (reg_cal) {
+			unregister_kretprobe(&rp_cal_info);
+			reg_cal = false;
+			pr_info("cal_info 已关闭\n");
+		}
 	}
-	ret = hb_apply(idx, want);
-	if (!ret)
-		feat_enabled[idx] = want;
 	mutex_unlock(&hb_lock);
 	return ret;
 }
@@ -123,56 +241,42 @@ static const struct kernel_param_ops hb_bool_ops = {
 	.get = param_get_bool,
 };
 
+module_param_cb(nbforce, &hb_bool_ops, &feat_enabled[IDX_NBFORCE], 0644);
+module_param_cb(dbg,     &hb_bool_ops, &feat_enabled[IDX_DBG],     0644);
 module_param_cb(calinfo, &hb_bool_ops, &feat_enabled[IDX_CALINFO], 0644);
-module_param_cb(caldg,   &hb_bool_ops, &feat_enabled[IDX_CALDG],   0644);
-module_param_cb(fids,    &hb_bool_ops, &feat_enabled[IDX_FIDS],    0644);
-module_param_cb(pds,     &hb_bool_ops, &feat_enabled[IDX_PDS],     0644);
 
 static int __init hb_init(void)
 {
-	int ret, i;
-
-	if (!IS_ENABLED(CONFIG_ARM64)) {
-		pr_err("仅 arm64\n");
-		return -EINVAL;
-	}
-
 	mutex_lock(&hb_lock);
-	for (i = 0; i < N_FEAT; i++) {
-		if (!feat_enabled[i])
-			continue;
-		ret = hb_apply(i, true);
-		if (ret) {
-			while (--i >= 0)
-				if (feat_registered[i])
-					hb_apply(i, false);
-			mutex_unlock(&hb_lock);
-			return ret;
-		}
+	hb_register_all();
+	if (feat_enabled[IDX_CALINFO]) {
+		if (register_kretprobe(&rp_cal_info) == 0)
+			reg_cal = true;
 	}
 	hb_initialized = true;
 	mutex_unlock(&hb_lock);
-	pr_info("hksbreak v3 已加载: calinfo=%d caldg=%d fids=%d pds=%d\n",
-		feat_enabled[IDX_CALINFO], feat_enabled[IDX_CALDG],
-		feat_enabled[IDX_FIDS], feat_enabled[IDX_PDS]);
+
+	pr_info("hksbreak v4 已加载: nbforce=%d dbg=%d (load_module=%d, nb=%d/%d)\n",
+		feat_enabled[IDX_NBFORCE], feat_enabled[IDX_DBG],
+		reg_load, reg_nb[0], reg_nb[1]);
 	return 0;
 }
 
 static void __exit hb_exit(void)
 {
-	int i;
-
 	mutex_lock(&hb_lock);
 	hb_initialized = false;
-	for (i = 0; i < N_FEAT; i++)
-		if (feat_registered[i])
-			hb_apply(i, false);
+	if (reg_cal) {
+		unregister_kretprobe(&rp_cal_info);
+		reg_cal = false;
+	}
+	hb_unregister_all();
 	mutex_unlock(&hb_lock);
-	pr_info("hksbreak v3 已卸载\n");
+	pr_info("hksbreak v4 已卸载\n");
 }
 
 module_init(hb_init);
 module_exit(hb_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("hks-dfd cal_info hash-check neutralizer (v3)");
+MODULE_DESCRIPTION("hks-dfd layer2 module-notifier neutralizer (v4)");
