@@ -10,8 +10,8 @@ android {
         applicationId "com.dastool"
         minSdk 26
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode 2
+        versionName "1.1"
     }
 
     // 固定密钥：保证每次 CI 出的包签名一致，可以直接覆盖安装

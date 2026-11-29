@@ -37,6 +37,18 @@ public class MainActivity extends Activity {
     private ScrollView scrollView;
     private int rootMode = MODE_UNKNOWN;
 
+    /* 一项任务执行期间锁住所有按钮，避免用户抢在装载完成前点保存 */
+    private volatile boolean busy = false;
+    private final java.util.List<View> actionViews = new java.util.ArrayList<>();
+
+    /* 保存前先等缓冲区有数据（最多 30 秒），避免"点太早"报空 */
+    private static final String WAIT_AND_SAVE =
+            "i=0; while [ $i -lt 30 ]; do "
+                    + "n=$(cat /proc/opensesame_cap 2>/dev/null | wc -c); "
+                    + "if [ \"$n\" -gt 0 ]; then break; fi; "
+                    + "sleep 1; i=$((i+1)); done; "
+                    + "sh /data/adb/dastool.sh cap save";
+
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -47,13 +59,18 @@ public class MainActivity extends Activity {
         scrollView = findViewById(R.id.scroll);
         logView.setMovementMethod(new ScrollingMovementMethod());
 
+        int[] ids = {R.id.btnRecheck, R.id.btnInstall, R.id.btnLoad,
+                R.id.btnCapOn, R.id.btnCapSave, R.id.btnCapOff, R.id.btnExport};
+        for (int id : ids) {
+            actionViews.add(findViewById(id));
+        }
+
         findViewById(R.id.btnRecheck).setOnClickListener(v -> checkRoot());
         findViewById(R.id.btnInstall).setOnClickListener(v -> releaseTools());
         findViewById(R.id.btnLoad).setOnClickListener(v -> pickKo());
         findViewById(R.id.btnCapOn).setOnClickListener(v -> run("开启捕获",
                 "sh /data/adb/dastool.sh cap on"));
-        findViewById(R.id.btnCapSave).setOnClickListener(v -> run("保存捕获",
-                "sh /data/adb/dastool.sh cap save"));
+        findViewById(R.id.btnCapSave).setOnClickListener(v -> run("保存捕获", WAIT_AND_SAVE));
         findViewById(R.id.btnCapOff).setOnClickListener(v -> run("关闭捕获",
                 "sh /data/adb/dastool.sh cap off"));
         findViewById(R.id.btnExport).setOnClickListener(v -> run("导出",
@@ -61,7 +78,7 @@ public class MainActivity extends Activity {
                         + "ls -l /sdcard/Download/*.ko 2>/dev/null || echo '(还没有捕获文件)'"));
         findViewById(R.id.btnClear).setOnClickListener(v -> logView.setText(""));
 
-        log("dastool 1.0\n");
+        log("dastool 1.1\n");
         log("① 释放工具 → ② 装驱动 / ③ 抓镜像\n\n");
         checkRoot();
     }
@@ -69,35 +86,42 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------ root 检测 --
 
     private void checkRoot() {
+        if (!beginBusy()) {
+            return;
+        }
         log("检测 root…\n");
         new Thread(() -> {
-            String r = execSu("id -u", 40000);
-            boolean ok = r != null && "0".equals(firstLine(r));
-            if (ok) {
-                rootMode = MODE_SU;
-                setChip(true, "root 已授权");
-                log("[ok] root 已授权（uid 0）\n");
-                String st = exec("sh /data/adb/dastool.sh state", 10000);
-                if (st != null && !st.contains("[exit 127]")) {
-                    log(st + "\n");
+            try {
+                String r = execSu("id -u", 40000);
+                boolean ok = r != null && "0".equals(firstLine(r));
+                if (ok) {
+                    rootMode = MODE_SU;
+                    setChip(true, "root 已授权");
+                    log("[ok] root 已授权（uid 0）\n");
+                    String st = exec("sh /data/adb/dastool.sh state", 10000);
+                    if (st != null && !st.contains("[exit 127]")) {
+                        log(st + "\n");
+                    } else {
+                        log("[!] 工具文件还没释放，点 ① 释放一次\n");
+                    }
+                } else if (r != null) {
+                    setChip(false, "root 被拒绝");
+                    log("[x] su 有响应但不是 root：" + r.trim() + "\n"
+                            + "    在 KernelSU 管理器里给 dastool 授权后点「重新检测」\n");
                 } else {
-                    log("[!] 工具文件还没释放，点 ① 释放一次\n");
+                    // su 执行不了，试静默通道
+                    String c = execChannel("echo pong", 3000);
+                    if (c != null && c.contains("pong")) {
+                        rootMode = MODE_CHANNEL;
+                        setChip(true, "root 已就绪");
+                        log("[ok] 已通过后台通道获得 root\n");
+                    } else {
+                        setChip(false, "未获得 root");
+                        log("[x] 拿不到 root。确认 KernelSU 已给本应用授权，然后点「重新检测」。\n");
+                    }
                 }
-            } else if (r != null) {
-                setChip(false, "root 被拒绝");
-                log("[x] su 有响应但不是 root：" + r.trim() + "\n"
-                        + "    在 KernelSU 管理器里给 dastool 授权后点「重新检测」\n");
-            } else {
-                // su 执行不了，试静默通道
-                String c = execChannel("echo pong", 3000);
-                if (c != null && c.contains("pong")) {
-                    rootMode = MODE_CHANNEL;
-                    setChip(true, "root 已就绪");
-                    log("[ok] 已通过后台通道获得 root\n");
-                } else {
-                    setChip(false, "未获得 root");
-                    log("[x] 拿不到 root。确认 KernelSU 已给本应用授权，然后点「重新检测」。\n");
-                }
+            } finally {
+                endBusy();
             }
         }).start();
     }
@@ -215,29 +239,73 @@ public class MainActivity extends Activity {
     }
 
     private void run(String title, String cmd) {
+        if (!beginBusy()) {
+            return;
+        }
         log("— " + title + " —\n");
         new Thread(() -> {
-            String r = exec(cmd, 180000);
-            log(r == null ? "[x] 没有响应（root 授权了吗？）\n" : r + "\n");
+            try {
+                String r = exec(cmd, 300000);
+                log(r == null ? "[x] 没有响应（root 授权了吗？）\n" : r + "\n");
+            } finally {
+                endBusy();
+            }
         }).start();
+    }
+
+    /** 同一时刻只允许一个任务；返回 false 表示正忙。 */
+    private boolean beginBusy() {
+        synchronized (actionViews) {
+            if (busy) {
+                log("[!] 上一项还在执行，等它跑完再点\n");
+                return false;
+            }
+            busy = true;
+        }
+        runOnUiThread(() -> {
+            for (View v : actionViews) {
+                v.setEnabled(false);
+                v.setAlpha(0.45f);
+            }
+        });
+        return true;
+    }
+
+    private void endBusy() {
+        synchronized (actionViews) {
+            busy = false;
+        }
+        runOnUiThread(() -> {
+            for (View v : actionViews) {
+                v.setEnabled(true);
+                v.setAlpha(1f);
+            }
+        });
     }
 
     // ------------------------------------------------------------ 释放工具 --
 
     private void releaseTools() {
+        if (!beginBusy()) {
+            return;
+        }
         log("— 释放工具文件 —\n");
         new Thread(() -> {
-            File cache = getCacheDir();
-            if (!stage("dastool.sh", new File(cache, "dastool.sh"))
-                    || !stage("evcap.ko", new File(cache, "evcap.ko"))) {
-                log("[x] 内置文件解压失败\n");
-                return;
+            try {
+                File cache = getCacheDir();
+                if (!stage("dastool.sh", new File(cache, "dastool.sh"))
+                        || !stage("evcap.ko", new File(cache, "evcap.ko"))) {
+                    log("[x] 内置文件解压失败\n");
+                    return;
+                }
+                String cmd = "cp " + cache + "/dastool.sh /data/adb/dastool.sh && chmod 755 /data/adb/dastool.sh; "
+                        + "cp " + cache + "/evcap.ko /data/adb/evcap.ko && chmod 644 /data/adb/evcap.ko; "
+                        + "ls -l /data/adb/dastool.sh /data/adb/evcap.ko";
+                String r = exec(cmd, 30000);
+                log(r == null ? "[x] 没有响应（root 授权了吗？）\n" : r + "\n");
+            } finally {
+                endBusy();
             }
-            String cmd = "cp " + cache + "/dastool.sh /data/adb/dastool.sh && chmod 755 /data/adb/dastool.sh; "
-                    + "cp " + cache + "/evcap.ko /data/adb/evcap.ko && chmod 644 /data/adb/evcap.ko; "
-                    + "ls -l /data/adb/dastool.sh /data/adb/evcap.ko";
-            String r = exec(cmd, 30000);
-            log(r == null ? "[x] 没有响应（root 授权了吗？）\n" : r + "\n");
         }).start();
     }
 
@@ -275,26 +343,34 @@ public class MainActivity extends Activity {
         if (req == REQ_KO && res == RESULT_OK && data != null && data.getData() != null) {
             Uri uri = data.getData();
             final String name = queryName(uri);
+            if (!beginBusy()) {
+                return;
+            }
             log("— 装载 " + name + " —\n");
+            log("正在走 ev 白名单，大约 10~40 秒，别点别的按钮…\n");
             new Thread(() -> {
-                File dest = new File(getCacheDir(), "upload.ko");
-                try (InputStream in = getContentResolver().openInputStream(uri);
-                     OutputStream out = new FileOutputStream(dest)) {
-                    if (in == null) {
-                        throw new IllegalStateException("读不到文件");
+                try {
+                    File dest = new File(getCacheDir(), "upload.ko");
+                    try (InputStream in = getContentResolver().openInputStream(uri);
+                         OutputStream out = new FileOutputStream(dest)) {
+                        if (in == null) {
+                            throw new IllegalStateException("读不到文件");
+                        }
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                        }
+                    } catch (Exception e) {
+                        log("[x] 复制到设备失败: " + e.getMessage() + "\n");
+                        return;
                     }
-                    byte[] buf = new byte[16384];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n);
-                    }
-                } catch (Exception e) {
-                    log("[x] 复制到设备失败: " + e.getMessage() + "\n");
-                    return;
+                    log("已暂存 " + dest.length() + " 字节\n\n");
+                    String r = exec("sh /data/adb/dastool.sh load " + dest, 240000);
+                    log(r == null ? "[x] 没有响应\n" : r + "\n");
+                } finally {
+                    endBusy();
                 }
-                log("已暂存 " + dest.length() + " 字节\n\n");
-                String r = exec("sh /data/adb/dastool.sh load " + dest, 240000);
-                log(r == null ? "[x] 没有响应\n" : r + "\n");
             }).start();
         }
     }
