@@ -36,8 +36,8 @@ static struct kprobe kps[ARRAY_SIZE(targets)];
 
 static void dump_code(const char *name, unsigned long addr)
 {
-	u8 buf[64];
-	int i, n = 64;
+	u8 buf[256];
+	int i, n = 256;
 	int got;
 
 	if (!addr) {
