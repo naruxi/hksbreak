@@ -1,0 +1,6 @@
+id=opensesame
+name=OpenSesame
+version=v0.3.0
+versionCode=8
+author=ZRen277353
+description=芝麻开门: 可开关放行 vermagic 与符号 CRC 校验, 多 GKI KMI 自动适配 (5.10/5.15/6.1/6.6)。默认全部关闭, WebUI 控制开关、开机自启与日志。
